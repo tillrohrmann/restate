@@ -273,6 +273,10 @@ where
 
         let invoker_capacity = InvokerCapacity::new(
             config.worker.invoker.concurrent_invocations_limit(),
+            config
+                .common
+                .experimental
+                .is_cooperative_suspension_enabled(),
             config.worker.invoker.invocation_throttling.as_ref(),
             config.worker.invoker.action_throttling.as_ref(),
             invoker_memory_pool,

@@ -18,6 +18,7 @@ mod user_limiter;
 pub use self::permit::PermitBuilder;
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::task::Poll;
 
 use tokio::sync::mpsc;
@@ -34,6 +35,7 @@ use restate_storage_api::vqueue_table::{EntryKey, EntryMetadata};
 use restate_types::vqueues::EntryKind;
 use restate_types::{LockName, Scope};
 use restate_util_string::ReString;
+use restate_worker_api::invoker::reclaim::ReclaimPool;
 use restate_worker_api::resources::{ResourceManagerUpdate, UserPermitKind};
 use restate_worker_api::{ResourceKind, UserLimitCounterEntry};
 
@@ -73,6 +75,7 @@ impl ResourceManager {
     pub async fn create<S: LoadLocks + Send + Sync + 'static>(
         storage: S,
         concurrency_limiter: Concurrency,
+        reclaim_pool: Option<Arc<ReclaimPool>>,
         global_throttling: Option<GlobalTokenBucket>,
         memory_pool: MemoryPool,
         initial_invocation_memory: NonZeroByteCount,
@@ -82,7 +85,7 @@ impl ResourceManager {
         let (_tx, rx) = mpsc::unbounded_channel();
 
         Ok(Self {
-            invoker_concurrency: InvokerConcurrencyLimiter::new(concurrency_limiter),
+            invoker_concurrency: InvokerConcurrencyLimiter::new(concurrency_limiter, reclaim_pool),
             invoker_throttling: InvokerThrottlingLimiter::new(global_throttling),
             invoker_memory: InvokerMemoryLimiter::new(memory_pool, initial_invocation_memory),
             user_limiter: UserLimiter::create(),

@@ -12,6 +12,7 @@ pub mod capacity;
 mod effects;
 mod handle;
 pub mod invocation_reader;
+pub mod reclaim;
 pub mod status_handle;
 
 pub use effects::*;

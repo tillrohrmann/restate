@@ -790,6 +790,7 @@ where
                     ResourceManager::create(
                         partition_store.partition_db().clone(),
                         node_ctx.invoker_capacity.concurrency.clone(),
+                        node_ctx.invoker_capacity.reclaim_pool.clone(),
                         node_ctx.invoker_capacity.invocation_token_bucket.clone(),
                         node_ctx.invoker_capacity.memory_pool.clone(),
                         node_ctx.invoker_capacity.initial_invocation_memory,

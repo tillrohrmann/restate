@@ -703,6 +703,7 @@ mod tests {
         ResourceManager::create(
             db.clone(),
             concurrency,
+            None,
             global_throttling,
             MemoryPool::unlimited(),
             NonZeroByteCount::new(NonZeroUsize::MIN),

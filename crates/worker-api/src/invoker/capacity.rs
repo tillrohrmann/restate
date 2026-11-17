@@ -9,6 +9,7 @@
 // by the Apache License, Version 2.0.
 
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 
 use metrics::{Counter, counter, gauge};
 
@@ -16,6 +17,7 @@ use restate_futures_util::concurrency::{Concurrency, PermitObserver};
 use restate_memory::{MemoryPool, NonZeroByteCount};
 use restate_types::config::{DEFAULT_PER_INVOCATION_INITIAL_MEMORY, ThrottlingOptions};
 
+use super::reclaim::ReclaimPool;
 use crate::metric_definitions::{
     INVOKER_CONCURRENCY_LIMIT, INVOKER_CONCURRENCY_SLOTS_ACQUIRED,
     INVOKER_CONCURRENCY_SLOTS_RELEASED, describe_metrics,
@@ -42,6 +44,9 @@ pub type TokenBucket<C = gardal::TokioClock> = gardal::SharedTokenBucket<C>;
 #[derive(Clone)]
 pub struct InvokerCapacity {
     pub concurrency: Concurrency,
+    /// Lets idle invocations give up their concurrency slot for waiting ones. `None` if
+    /// cooperative suspension is disabled or the concurrency is unlimited.
+    pub reclaim_pool: Option<Arc<ReclaimPool>>,
     pub invocation_token_bucket: Option<TokenBucket>,
     pub action_token_bucket: Option<TokenBucket>,
     pub memory_pool: MemoryPool,
@@ -53,6 +58,7 @@ impl InvokerCapacity {
     pub const fn new_unlimited() -> Self {
         Self {
             concurrency: Concurrency::new_unlimited(),
+            reclaim_pool: None,
             invocation_token_bucket: None,
             action_token_bucket: None,
             memory_pool: MemoryPool::unlimited(),
@@ -62,6 +68,7 @@ impl InvokerCapacity {
 
     pub fn new(
         concurrency: Option<NonZeroUsize>,
+        cooperative_suspension: bool,
         invocation_throttling: Option<&ThrottlingOptions>,
         action_throttling: Option<&ThrottlingOptions>,
         memory_pool: MemoryPool,
@@ -79,6 +86,8 @@ impl InvokerCapacity {
                     released: counter!(INVOKER_CONCURRENCY_SLOTS_RELEASED),
                 },
             ),
+            reclaim_pool: (cooperative_suspension && concurrency.is_some())
+                .then(Arc::<ReclaimPool>::default),
             invocation_token_bucket: invocation_throttling.map(|opts| {
                 TokenBucket::new(gardal::Limit::from(opts.clone()), gardal::TokioClock)
             }),

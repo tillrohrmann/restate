@@ -1313,6 +1313,16 @@ experimental! {
     ///
     /// Since v1.8.2
     write_blob_table,
+
+    /// # Suspend idle invocations when the invoker runs out of concurrency slots
+    ///
+    /// When enabled and `worker.invoker.concurrent-invocations-limit` is set, an invocation
+    /// that only waits for results and is not executing any side effect is suspended as soon
+    /// as another invocation waits for a concurrency slot, instead of holding its slot until
+    /// the inactivity timeout fires. Requires service protocol v7.
+    ///
+    /// Since v1.8.2
+    cooperative_suspension,
 }
 
 impl Experimental {
