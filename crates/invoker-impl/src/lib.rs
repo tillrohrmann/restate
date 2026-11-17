@@ -59,6 +59,7 @@ use restate_types::time::MillisSinceEpoch;
 use restate_util_time::DurationExt;
 use restate_worker_api::invoker::capacity::TokenBucket;
 use restate_worker_api::invoker::invocation_reader::InvocationReader;
+use restate_worker_api::invoker::reclaim::ReclaimPool;
 use restate_worker_api::invoker::{
     Effect, EffectKind, FencedEffect, InvocationStatusReport, YieldReason,
 };
@@ -152,6 +153,7 @@ struct DefaultInvocationTaskRunner<Schemas> {
     schemas: Live<Schemas>,
     action_token_bucket: Option<TokenBucket>,
     allow_protocol_v8: bool,
+    reclaim_pool: Option<Arc<ReclaimPool>>,
 }
 
 impl<IR, Schemas> InvocationTaskRunner<IR> for DefaultInvocationTaskRunner<Schemas>
@@ -192,6 +194,7 @@ where
                 invoker_tx,
                 invoker_rx,
                 self.action_token_bucket.clone(),
+                self.reclaim_pool.clone(),
                 limit_key,
                 idempotency_key,
                 opts.max_awaited_future_depth,
@@ -256,6 +259,7 @@ impl<StorageReader, Schemas> Service<StorageReader, Schemas> {
         schemas: Live<Schemas>,
         client: ServiceClient,
         action_token_bucket: Option<TokenBucket>,
+        reclaim_pool: Option<Arc<ReclaimPool>>,
     ) -> Service<StorageReader, Schemas>
     where
         StorageReader: InvocationReader + Clone + Send + Sync + 'static,
@@ -281,6 +285,7 @@ impl<StorageReader, Schemas> Service<StorageReader, Schemas> {
                         .common
                         .experimental
                         .is_protocol_v8_enabled(),
+                    reclaim_pool,
                 },
                 schemas,
                 invocation_tasks: Default::default(),
@@ -306,6 +311,7 @@ impl<StorageReader, Schemas> Service<StorageReader, Schemas> {
         service_client_options: &ServiceClientOptions,
         schemas: Live<Schemas>,
         action_token_bucket: Option<TokenBucket>,
+        reclaim_pool: Option<Arc<ReclaimPool>>,
     ) -> Result<Service<StorageReader, Schemas>, BuildError>
     where
         StorageReader: InvocationReader + Clone + Send + Sync + 'static,
@@ -323,6 +329,7 @@ impl<StorageReader, Schemas> Service<StorageReader, Schemas> {
             schemas,
             client,
             action_token_bucket,
+            reclaim_pool,
         ))
     }
 }
@@ -1962,6 +1969,7 @@ mod tests {
                 AssumeRoleCacheMode::None,
             )
             .unwrap(),
+            None,
             None,
         );
 

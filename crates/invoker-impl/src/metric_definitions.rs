@@ -19,10 +19,16 @@ pub const INVOKER_SENT_BYTES: &str = "restate.invoker.sent.bytes.total";
 pub const INVOKER_RECEIVED_BYTES: &str = "restate.invoker.received.bytes.total";
 pub const INVOKER_CLIENT_REQUESTS: &str = "restate.invoker.client_requests.total";
 
+pub const INVOKER_CONCURRENCY_SLOT_CLAIMS: &str = "restate.invoker.concurrency_slot_claims.total";
+
 pub const TASK_OP_STARTED: &str = "started";
 pub const TASK_OP_SUSPENDED: &str = "suspended";
 pub const TASK_OP_FAILED: &str = "failed";
 pub const TASK_OP_COMPLETED: &str = "completed";
+
+// Values of label `status` in INVOKER_CONCURRENCY_SLOT_CLAIMS.
+pub const CLAIM_STARTED: &str = "started";
+pub const CLAIM_EXPIRED: &str = "expired";
 
 pub(crate) fn describe_metrics() {
     describe_counter!(
@@ -59,6 +65,12 @@ pub(crate) fn describe_metrics() {
         INVOKER_RECEIVED_BYTES,
         Unit::Bytes,
         "Total bytes invoker has received from deployments"
+    );
+
+    describe_counter!(
+        INVOKER_CONCURRENCY_SLOT_CLAIMS,
+        Unit::Count,
+        "Idle invocations that were asked to suspend because another invocation waits for their concurrency slot"
     );
 
     describe_counter!(

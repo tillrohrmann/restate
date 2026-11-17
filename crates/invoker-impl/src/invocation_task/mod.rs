@@ -10,11 +10,13 @@
 
 mod retry_after;
 mod service_protocol_runner_v4;
+mod suspendability;
 
 use std::cmp;
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
@@ -53,6 +55,7 @@ use restate_worker_api::invoker::InvocationReaderError;
 use restate_worker_api::invoker::invocation_reader::{
     EagerState, InvocationReader, InvocationReaderTransaction,
 };
+use restate_worker_api::invoker::reclaim::ReclaimPool;
 
 use super::Notification;
 use crate::TokenBucket;
@@ -327,6 +330,9 @@ pub(super) struct InvocationTask<DMR> {
     action_token_bucket: Option<TokenBucket>,
 
     allow_protocol_v8: bool,
+    /// If set, the invocation gives up its concurrency slot for a waiting invocation while it
+    /// is idle.
+    reclaim_pool: Option<Arc<ReclaimPool>>,
 }
 
 /// This is needed to split the run_internal in multiple loop functions and have shortcircuiting.
@@ -400,6 +406,7 @@ where
         invoker_tx: fair_channel::Sender<InvocationTaskOutput>,
         invoker_rx: mpsc::UnboundedReceiver<Notification>,
         action_token_bucket: Option<TokenBucket>,
+        reclaim_pool: Option<Arc<ReclaimPool>>,
         limit_key: LimitKey<ReString>,
         idempotency_key: Option<ReString>,
         max_awaited_future_depth: usize,
@@ -421,6 +428,7 @@ where
             message_size_warning,
             retry_count_since_last_stored_entry,
             action_token_bucket,
+            reclaim_pool,
             limit_key,
             idempotency_key,
             max_awaited_future_depth,

@@ -52,8 +52,8 @@ use restate_types::journal_v2::raw::{
     CallOrSendMetadata, RawCommand, RawCommandSpecificMetadata, RawEntry, RawNotification,
 };
 use restate_types::journal_v2::{
-    CommandIndex, CommandType, Entry, EntryMetadata, EntryType, RunCommand, RunCompletion,
-    RunResult, SleepCommand, UnresolvedFuture,
+    CommandIndex, CommandType, Entry, EntryMetadata, EntryType, NotificationId, RunCommand,
+    RunCompletion, RunResult, SleepCommand, UnresolvedFuture,
 };
 use restate_types::limit_key::LimitKey;
 use restate_types::schema::deployment::{Deployment, DeploymentType, ProtocolType};
@@ -67,11 +67,13 @@ use restate_worker_api::invoker::invocation_reader::{
     EagerState, InvocationReader, InvocationReaderError, InvocationReaderTransaction, JournalEntry,
     JournalKind,
 };
+use restate_worker_api::invoker::reclaim::Claim;
 
 use crate::error::{
     CommandPreconditionError, InvocationErrorRelatedCommandV2, InvokerError,
     RequestedErrorBehavior, SdkInvocationErrorV2,
 };
+use crate::invocation_task::suspendability::Suspendability;
 use crate::invocation_task::{
     InvocationTask, InvocationTaskOutputInner, InvokerBodySender, InvokerBodyType, ResponseChunk,
     ResponseStream, TerminalLoopState, X_RESTATE_SERVER, collect_eager_state,
@@ -79,7 +81,8 @@ use crate::invocation_task::{
     service_protocol_version_to_header_value,
 };
 use crate::metric_definitions::{
-    INVOKER_CLIENT_REQUESTS, INVOKER_RECEIVED_BYTES, INVOKER_SENT_BYTES,
+    CLAIM_EXPIRED, CLAIM_STARTED, INVOKER_CLIENT_REQUESTS, INVOKER_CONCURRENCY_SLOT_CLAIMS,
+    INVOKER_RECEIVED_BYTES, INVOKER_SENT_BYTES,
 };
 use crate::{Notification, shortcircuit};
 
@@ -110,6 +113,11 @@ pub struct ServiceProtocolRunner<'a, Schemas> {
     deployment_type_str: &'static str,
 
     max_awaited_future_depth: usize,
+
+    /// Tracked only if this invocation can give up its concurrency slot while it is idle.
+    suspendability: Option<Suspendability>,
+    /// Set once the request stream was closed to free the concurrency slot of this invocation.
+    claim: Option<Claim>,
 }
 
 impl<'a, Schemas> ServiceProtocolRunner<'a, Schemas>
@@ -123,6 +131,10 @@ where
         max_awaited_future_depth: usize,
     ) -> Self {
         let encoder = Encoder::new(service_protocol_version);
+        let suspendability = invocation_task
+            .reclaim_pool
+            .is_some()
+            .then(Suspendability::default);
 
         Self {
             invocation_task,
@@ -131,8 +143,14 @@ where
             command_index: 0,
             deployment_type_str: deployment_type.as_static_str(),
             max_awaited_future_depth,
+            suspendability,
+            claim: None,
         }
     }
+
+    /// How long a claimed invocation gets to end its attempt before the claim is withdrawn, so
+    /// that another idle invocation can be asked to free its concurrency slot.
+    const CLAIM_DEADLINE: Duration = Duration::from_secs(5);
 
     /// How often to release excess outbound budget capacity during the bidi-stream phase.
     const BUDGET_RELEASE_INTERVAL: Duration = Duration::from_secs(5);
@@ -231,6 +249,8 @@ where
                 &mut attempt_span,
             )
             .await;
+
+        self.settle_claim(&result);
 
         // After successful termination decoder should
         // not have any remaining buffer
@@ -616,6 +636,10 @@ where
         release_interval.tick().await; // consume initial immediate tick
         let mut inactivity_timeout =
             std::pin::pin!(tokio::time::sleep(self.invocation_task.inactivity_timeout));
+        let reclaim_pool = self.invocation_task.reclaim_pool.clone();
+        // Pending for as long as the SDK is parked at an await point. It is kept across loop
+        // iterations so that the invocation keeps its place among the idle ones.
+        let mut claim = std::pin::pin!(None);
         let mut was_full = false;
         loop {
             // Stop reading from the deployment while the invoker hasn't caught up.
@@ -627,6 +651,16 @@ where
                     .reset(tokio::time::Instant::now() + self.invocation_task.inactivity_timeout);
             }
             was_full = !has_capacity;
+            if let Some(reclaim_pool) = &reclaim_pool {
+                let is_suspendable = self
+                    .suspendability
+                    .as_ref()
+                    .is_some_and(Suspendability::is_suspendable);
+                if is_suspendable != claim.is_some() {
+                    claim.set(is_suspendable.then(|| reclaim_pool.claim()));
+                }
+            }
+
             tokio::select! {
                 opt_completion = self.invocation_task.invoker_rx.recv() => {
                     match opt_completion {
@@ -667,6 +701,11 @@ where
                                     panic!("v4+ protocol runner expected JournalV2 entry but got {other:?}")
                                 }
                             };
+                            if let Some(suspendability) = &mut self.suspendability
+                                && let RawEntry::Notification(notification) = &raw_entry
+                            {
+                                suspendability.on_notification_sent(notification.id());
+                            }
                             trace!("Sending the entry to the wire");
                             shortcircuit!(self.write_entry_with_lease(&mut http_stream_tx, raw_entry, Some(lease)));
                         }
@@ -675,6 +714,9 @@ where
                             shortcircuit!(self.write(&mut http_stream_tx, Message::new_command_ack(entry_index)));
                         },
                         Some(Notification::ProposeRunCompletionAck(completion_id)) => {
+                            if let Some(suspendability) = &mut self.suspendability {
+                                suspendability.on_notification_sent(NotificationId::for_completion(completion_id));
+                            }
                             trace!("Sending ProposeRunCompletionAck to the wire");
                             shortcircuit!(self.write(&mut http_stream_tx, Message::new_propose_run_completion_ack(completion_id)));
                         },
@@ -718,7 +760,35 @@ where
                     // closing the request stream and the invoker input channel.
                     return TerminalLoopState::Continue(())
                 },
+                claimed = Self::claimed(claim.as_mut()) => {
+                    debug!("Another invocation waits for a concurrency slot, going to suspend idle invocation");
+                    counter!(INVOKER_CONCURRENCY_SLOT_CLAIMS, "status" => CLAIM_STARTED).increment(1);
+                    self.claim = Some(claimed);
+                    // Same as for the inactivity timeout: closing the request stream makes the
+                    // SDK suspend at the await point it is parked at.
+                    return TerminalLoopState::Continue(())
+                },
             }
+        }
+    }
+
+    /// Settles the claim of this attempt, if any, once the attempt is over.
+    fn settle_claim(&mut self, result: &TerminalLoopState<()>) {
+        // The concurrency slot is released once the invoker learns that the attempt suspended or
+        // completed. In any other case the invocation keeps its slot, and dropping the claim lets
+        // another idle invocation be asked instead.
+        if let Some(claim) = self.claim.take()
+            && (result.is_closed() || result.is_suspend())
+        {
+            claim.fulfilled();
+        }
+    }
+
+    /// Resolves once the pending `claim` does. Stays pending if there is none.
+    async fn claimed(claim: Pin<&mut Option<impl Future<Output = Claim>>>) -> Claim {
+        match claim.as_pin_mut() {
+            Some(claim) => claim.await,
+            None => std::future::pending().await,
         }
     }
 
@@ -733,6 +803,7 @@ where
         S: Stream<Item = Result<DecoderStreamItem, InvokerError>> + Unpin,
         IR: InvocationReader,
     {
+        let mut claim_deadline = std::pin::pin!(tokio::time::sleep(Self::CLAIM_DEADLINE));
         loop {
             // Stop reading from the deployment while the invoker hasn't caught up.
             let has_capacity = self.invocation_task.invoker_tx.has_capacity();
@@ -756,6 +827,12 @@ where
                     }
                 },
                 _ = self.invocation_task.invoker_tx.capacity(), if !has_capacity => {},
+                _ = &mut claim_deadline, if self.claim.is_some() => {
+                    debug!("The invocation did not suspend in time to free its concurrency slot");
+                    counter!(INVOKER_CONCURRENCY_SLOT_CLAIMS, "status" => CLAIM_EXPIRED).increment(1);
+                    // Dropping the claim lets another idle invocation be asked instead.
+                    self.claim = None;
+                },
                 _ = tokio::time::sleep(self.invocation_task.abort_timeout), if has_capacity => {
                     warn!("Inactivity detected, going to close invocation");
                     return TerminalLoopState::Failed(InvokerError::AbortTimeoutFired(self.invocation_task.abort_timeout.into()))
@@ -1025,6 +1102,11 @@ where
             restate.protocol.message = ?message.proto_debug(),
             "Received message"
         );
+        if let Some(suspendability) = &mut self.suspendability
+            && !matches!(message, Message::AwaitingOn(_))
+        {
+            suspendability.on_sdk_progress();
+        }
         match message {
             // Control messages
             Message::Start { .. } => {
@@ -1542,9 +1624,7 @@ where
         awaiting_on: proto::AwaitingOnMessage,
         encoded_length: usize,
     ) -> TerminalLoopState<()> {
-        // this message should mark this invocation as suspendable.
-        // if it's not running any side effects.
-
+        let executing_side_effects = awaiting_on.executing_side_effects;
         let Some(awaiting_on) = awaiting_on.awaiting_on else {
             return TerminalLoopState::Failed(InvokerError::EmptyAwaitingOnMessage);
         };
@@ -1560,14 +1640,16 @@ where
                 .try_into()
                 .map_err(|e| InvokerError::Encoding(GenericError::from(e).into()))
         );
+        if let Some(suspendability) = &mut self.suspendability {
+            suspendability.on_awaiting_on(&unresolved_future, executing_side_effects);
+        }
         self.invocation_task
             .send_invoker_tx(InvocationTaskOutputInner::AwaitingOn {
                 unresolved_future,
                 encoded_length,
             });
 
-        // todo(azmy): Handle awaiting on message
-        //  Also verify that we keep correctly updated the InvocationStatusReportInner.last_awaiting_on_unresolved_future field!
+        // todo(azmy): Verify that we keep correctly updated the InvocationStatusReportInner.last_awaiting_on_unresolved_future field!
         TerminalLoopState::Continue(())
     }
 
@@ -1898,5 +1980,266 @@ where
                 Err(e) => return Poll::Ready(Some(Err(e.into()))),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::sync::Arc;
+
+    use futures::poll;
+    use tokio_stream::wrappers::UnboundedReceiverStream;
+
+    use restate_service_client::{AssumeRoleCacheMode, ServiceClient};
+    use restate_types::config::ServiceClientOptions;
+    use restate_types::live::Live;
+    use restate_types::schema::Schema;
+    use restate_worker_api::invoker::reclaim::ReclaimPool;
+
+    use crate::fair_channel;
+    use crate::invocation_task::InvocationTaskOutput;
+    use crate::test_util::EmptyStorageReader;
+
+    type SdkMessage = Result<DecoderStreamItem, InvokerError>;
+
+    const INACTIVITY_TIMEOUT: Duration = Duration::from_secs(60);
+    const ABORT_TIMEOUT: Duration = Duration::from_secs(600);
+
+    fn completion(completion_id: u32) -> proto::Future {
+        proto::Future {
+            waiting_completions: vec![completion_id],
+            ..Default::default()
+        }
+    }
+
+    fn awaiting_on(completion_id: u32, executing_side_effects: bool) -> SdkMessage {
+        Ok(DecoderStreamItem::Message(
+            MessageHeader::new(MessageType::AwaitingOn, 0),
+            Message::AwaitingOn(proto::AwaitingOnMessage {
+                awaiting_on: Some(completion(completion_id)),
+                executing_side_effects,
+            }),
+        ))
+    }
+
+    fn suspension(completion_id: u32) -> SdkMessage {
+        Ok(DecoderStreamItem::Message(
+            MessageHeader::new(MessageType::Suspension, 0),
+            Message::Suspension(proto::SuspensionMessage {
+                awaiting_on: Some(completion(completion_id)),
+            }),
+        ))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn invocation_task(
+        reclaim_pool: Option<Arc<ReclaimPool>>,
+    ) -> (
+        InvocationTask<Schema>,
+        mpsc::UnboundedSender<Notification>,
+        fair_channel::Receiver<InvocationTaskOutput>,
+    ) {
+        let outputs = fair_channel::Receiver::default();
+        let invoker_tx = outputs.sender(NonZeroUsize::MAX);
+        let (notifications, invoker_rx) = mpsc::unbounded_channel();
+        let task = InvocationTask::new(
+            ServiceClient::from_options(
+                &ServiceClientOptions::default(),
+                AssumeRoleCacheMode::None,
+            )
+            .unwrap(),
+            InvocationId::mock_random(),
+            0,
+            InvocationTarget::mock_service(),
+            INACTIVITY_TIMEOUT,
+            ABORT_TIMEOUT,
+            1024,
+            NonZeroUsize::new(1024).unwrap(),
+            NonZeroUsize::new(1024).unwrap(),
+            0,
+            Live::from_value(Schema::default()),
+            invoker_tx,
+            invoker_rx,
+            None,
+            reclaim_pool,
+            LimitKey::None,
+            None,
+            10,
+            false,
+        );
+        (task, notifications, outputs)
+    }
+
+    fn runner(task: &mut InvocationTask<Schema>) -> ServiceProtocolRunner<'_, Schema> {
+        ServiceProtocolRunner::new(
+            task,
+            ServiceProtocolVersion::V7,
+            &DeploymentType::Http {
+                address: "http://localhost:9080".parse().unwrap(),
+                protocol_type: ProtocolType::BidiStream,
+                http_version: http::Version::HTTP_2,
+                auth: None,
+            },
+            10,
+        )
+    }
+
+    /// Runs the bidi-stream phase of an attempt until it does not make progress any more.
+    macro_rules! poll_bidi_stream_loop {
+        ($bidi_stream_loop:ident) => {{
+            // let the timers and channels of the loop register their wakers
+            tokio::task::yield_now().await;
+            poll!($bidi_stream_loop.as_mut())
+        }};
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_invocation_suspends_for_a_waiting_invocation() {
+        let pool = Arc::new(ReclaimPool::default());
+        let (mut task, notifications, _outputs) = invocation_task(Some(Arc::clone(&pool)));
+        let mut runner = runner(&mut task);
+        let (sdk, sdk_rx) = mpsc::unbounded_channel();
+        let mut sdk_rx = UnboundedReceiverStream::new(sdk_rx);
+        let (request_tx, mut request_rx) = mpsc::unbounded_channel();
+        let mut budget = LocalMemoryPool::unlimited();
+        let mut span = ServiceSpan::noop();
+        let mut reader = EmptyStorageReader;
+
+        {
+            let mut bidi_stream_loop = std::pin::pin!(runner.bidi_stream_loop(
+                request_tx,
+                &mut sdk_rx,
+                &mut reader,
+                JournalKind::V2,
+                0,
+                &mut budget,
+                &mut span,
+            ));
+
+            // An invocation that runs user code keeps its slot, even if somebody waits for it.
+            pool.waiter_added();
+            assert!(poll_bidi_stream_loop!(bidi_stream_loop).is_pending());
+
+            // Neither is it interrupted while it executes a side effect, ...
+            sdk.send(awaiting_on(1, true)).unwrap();
+            assert!(poll_bidi_stream_loop!(bidi_stream_loop).is_pending());
+
+            // ... nor if the result it awaits is already on its way to the SDK.
+            notifications
+                .send(Notification::ProposeRunCompletionAck(1))
+                .unwrap();
+            assert!(poll_bidi_stream_loop!(bidi_stream_loop).is_pending());
+            sdk.send(awaiting_on(1, false)).unwrap();
+            assert!(poll_bidi_stream_loop!(bidi_stream_loop).is_pending());
+            assert_eq!(pool.waiting_and_pending(), (1, 0));
+
+            // Once the SDK is parked at an await point, the invocation gives up its slot by
+            // closing the request stream, long before the inactivity timeout.
+            sdk.send(awaiting_on(2, false)).unwrap();
+            assert!(matches!(
+                poll_bidi_stream_loop!(bidi_stream_loop),
+                Poll::Ready(TerminalLoopState::Continue(()))
+            ));
+        }
+        assert_eq!(pool.waiting_and_pending(), (1, 1));
+        // the ack is the only message that was written before the request stream got closed
+        assert!(request_rx.recv().await.is_some());
+        assert!(request_rx.recv().await.is_none());
+
+        // The SDK suspends. The claim stays counted until the slot is handed to the waiter.
+        sdk.send(suspension(2)).unwrap();
+        let result = runner
+            .response_stream_loop(&mut sdk_rx, &mut reader, &mut budget, &mut span)
+            .await;
+        assert!(result.is_suspend());
+        runner.settle_claim(&result);
+        assert_eq!(pool.waiting_and_pending(), (1, 1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn claim_is_withdrawn_if_the_invocation_does_not_suspend_in_time() {
+        let pool = Arc::new(ReclaimPool::default());
+        let (mut task, _notifications, _outputs) = invocation_task(Some(Arc::clone(&pool)));
+        let mut runner = runner(&mut task);
+        let (sdk, sdk_rx) = mpsc::unbounded_channel();
+        let mut sdk_rx = UnboundedReceiverStream::new(sdk_rx);
+        let (request_tx, _request_rx) = mpsc::unbounded_channel();
+        let mut budget = LocalMemoryPool::unlimited();
+        let mut span = ServiceSpan::noop();
+        let mut reader = EmptyStorageReader;
+
+        pool.waiter_added();
+        sdk.send(awaiting_on(1, false)).unwrap();
+        let result = runner
+            .bidi_stream_loop(
+                request_tx,
+                &mut sdk_rx,
+                &mut reader,
+                JournalKind::V2,
+                0,
+                &mut budget,
+                &mut span,
+            )
+            .await;
+        assert!(matches!(result, TerminalLoopState::Continue(())));
+        assert_eq!(pool.waiting_and_pending(), (1, 1));
+
+        // The SDK neither suspends nor completes. After the deadline, the waiter can claim
+        // another invocation, while this attempt goes on until the abort timeout.
+        let started = tokio::time::Instant::now();
+        let result = {
+            let mut response_stream_loop = std::pin::pin!(runner.response_stream_loop(
+                &mut sdk_rx,
+                &mut reader,
+                &mut budget,
+                &mut span
+            ));
+            assert!(
+                tokio::time::timeout(Duration::from_secs(6), response_stream_loop.as_mut())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(pool.waiting_and_pending(), (1, 0));
+            response_stream_loop.await
+        };
+        assert!(matches!(
+            result,
+            TerminalLoopState::Failed(InvokerError::AbortTimeoutFired(_))
+        ));
+        assert!(started.elapsed() >= ABORT_TIMEOUT);
+
+        // a failed attempt keeps its slot, and settling it must not touch the counters again
+        runner.settle_claim(&result);
+        assert_eq!(pool.waiting_and_pending(), (1, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_invocation_keeps_its_slot_without_a_reclaim_pool() {
+        let (mut task, _notifications, _outputs) = invocation_task(None);
+        let mut runner = runner(&mut task);
+        let (sdk, sdk_rx) = mpsc::unbounded_channel();
+        let mut sdk_rx = UnboundedReceiverStream::new(sdk_rx);
+        let (request_tx, _request_rx) = mpsc::unbounded_channel();
+        let mut budget = LocalMemoryPool::unlimited();
+        let mut span = ServiceSpan::noop();
+        let mut reader = EmptyStorageReader;
+
+        sdk.send(awaiting_on(1, false)).unwrap();
+        let started = tokio::time::Instant::now();
+        let result = runner
+            .bidi_stream_loop(
+                request_tx,
+                &mut sdk_rx,
+                &mut reader,
+                JournalKind::V2,
+                0,
+                &mut budget,
+                &mut span,
+            )
+            .await;
+        assert!(matches!(result, TerminalLoopState::Continue(())));
+        assert_eq!(started.elapsed(), INACTIVITY_TIMEOUT);
     }
 }

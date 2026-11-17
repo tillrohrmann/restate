@@ -734,6 +734,7 @@ where
                     &config.worker.invoker.service_client,
                     schema,
                     node_ctx.invoker_capacity.action_token_bucket.clone(),
+                    node_ctx.invoker_capacity.reclaim_pool.clone(),
                 )?;
 
             let invoker_handle = invoker.handle();
